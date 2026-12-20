@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"crypto/tls"
+	"errors"
 	"golang/proto"
 	tunnelmanager "golang/server/tunnel-manager"
 	"log"
@@ -13,71 +14,69 @@ type Server struct {
 	Port          int
 	UseTls        bool
 	TlsConfig     *tls.Config
-	TunnelManager tunnelmanager.TunnelManager
+	TunnelManager *tunnelmanager.TunnelManager
 }
 
-func (s *Server) Start() {
+// Listen binds the tunnel port, with or without TLS.
+func (s *Server) Listen() (net.Listener, error) {
+	addr := ":" + strconv.Itoa(s.Port)
 	if s.UseTls {
-		go s.startTLSClientTunnelServer()
-	} else {
-		go s.startClientTunnelServer()
+		log.Println("Starting tls client tunnel server on port=", s.Port)
+		return tls.Listen("tcp", addr, s.TlsConfig)
 	}
-}
-
-func (s *Server) startTLSClientTunnelServer() {
-	log.Println("Starting tls client tunnel server on port=", s.Port)
-	ln, err := tls.Listen("tcp", ":"+strconv.Itoa(s.Port), s.TlsConfig)
-	if err != nil {
-		log.Println(err)
-		return
-	}
-	defer ln.Close()
-	s.workWithListener(ln)
-}
-
-func (s *Server) startClientTunnelServer() {
 	log.Println("Starting Non TLS Client Tunnel Server on port=", s.Port)
-	httpListener, _ := net.Listen("tcp", ":"+strconv.Itoa(s.Port))
-	s.workWithListener(httpListener)
+	return net.Listen("tcp", addr)
 }
 
-func (s *Server) workWithListener(listener net.Listener) {
+// Serve accepts tunnel connections until the listener is closed.
+func (s *Server) Serve(listener net.Listener) {
+	defer listener.Close()
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
-			log.Println("Failed to accept tunnel connection ", conn, err.Error())
-		} else {
-			go s.handleClientTunnelServerConnection(conn)
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			log.Println("Failed to accept tunnel connection ", err.Error())
+			continue
 		}
+		go s.handleClientTunnelServerConnection(conn)
 	}
 }
 
-func (s *Server) handleClientTunnelServerConnection(conn net.Conn) {
-	message, err := proto.ReceiveMessage(conn)
-	if err != nil {
-		log.Println("Failed to receive message from tunnel connection", conn)
-		err := conn.Close()
+func (s *Server) Start() {
+	go func() {
+		listener, err := s.Listen()
 		if err != nil {
+			log.Println("Could not start client tunnel server", err)
 			return
 		}
+		s.Serve(listener)
+	}()
+}
+
+// handleClientTunnelServerConnection reads the single message that opens a
+// tunnel and then hands the connection to the HTTP handler waiting for it.
+func (s *Server) handleClientTunnelServerConnection(conn net.Conn) {
+	message, tunnelConn, err := proto.ReceiveMessageThenRaw(conn)
+	if err != nil {
+		log.Println("Failed to receive message from tunnel connection", err)
+		conn.Close()
 		return
-	} else {
-		if message.MessageType == "init-request" {
-			log.Printf("Createing a new Tunnel %s\n", message)
-			s.TunnelManager.SaveTunnelConnection(message.TunnelId, conn)
-			// notify the corresponding http server go routine that there we have the connection
-			s.TunnelManager.HttpServerChannels[message.TunnelId] <- true
-			return
-		} else {
-			log.Println("Initial message from tunnel connection should be of type `init-request` found message ",
-				message)
-			//TODO : Check again , close the connection here?
-			err := conn.Close()
-			if err != nil {
-				return
-			}
-			return
-		}
 	}
 
+	if message.MessageType != "init-request" {
+		log.Println("Initial message from tunnel connection should be of type `init-request` found message ", message)
+		conn.Close()
+		return
+	}
+
+	log.Println("Creating a new Tunnel", message.TunnelId)
+	s.TunnelManager.SaveTunnelConnection(message.TunnelId, tunnelConn)
+
+	// Wake the HTTP handler that is waiting for this tunnel connection.
+	if !s.TunnelManager.SignalHttpServer(message.TunnelId) {
+		log.Println("No request is waiting for tunnel", message.TunnelId, "closing connection")
+		s.TunnelManager.RemoveTunnelConnection(message.TunnelId)
+	}
 }

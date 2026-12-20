@@ -10,7 +10,6 @@ import (
 	tunnelmanager "golang/server/tunnel-manager"
 	"gopkg.in/yaml.v3"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -22,20 +21,18 @@ type TunnelServerConfig struct {
 	ClientTunnelServerPort  int
 	ServerAdminServerPort   int
 	ServerTlsConfig         *tls.Config
+	HeartbeatUrl            string
 }
 
 func start(tunnelServerConfig TunnelServerConfig) {
 	useTLS := tunnelServerConfig.ServerTlsConfig != nil
-	controlManager := control.ControlManager{
-		ControlConnections: make(map[string]net.Conn),
-		ControlServerPort:  tunnelServerConfig.ClientControlServerPort,
-		UseTLS:             useTLS,
-		ServerTlsConfig:    tunnelServerConfig.ServerTlsConfig,
-	}
-	tunnelManager := tunnelmanager.TunnelManager{
-		TunnelConnections:  make(map[string]net.Conn),
-		HttpServerChannels: make(map[string]chan bool),
-	}
+	controlManager := control.NewControlManager(
+		tunnelServerConfig.ClientControlServerPort,
+		useTLS,
+		tunnelServerConfig.ServerTlsConfig,
+		tunnelServerConfig.HeartbeatUrl,
+	)
+	tunnelManager := tunnelmanager.NewTunnelManager()
 	controlManager.InitCronitorHeartbeat()
 	controlManager.CheckConnections()
 	//Start all the servers
@@ -63,15 +60,12 @@ func start(tunnelServerConfig TunnelServerConfig) {
 }
 
 func main() {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Println("Recover called from main error is ", r)
-		}
-	}()
+	log.SetFlags(log.LstdFlags | log.Lshortfile)
+	log.Println("Metrics endpoint at /metrics")
 	go func() {
-		log.Println("Metrics endpoing at /metrics")
-		http.Handle("/metrics", promhttp.Handler())
-		http.ListenAndServe(":2112", nil)
+		metricsMux := http.NewServeMux()
+		metricsMux.Handle("/metrics", promhttp.Handler())
+		log.Println(http.ListenAndServe(":2112", metricsMux))
 	}()
 	run()
 
@@ -83,9 +77,8 @@ func run() {
 		log.Fatal(err)
 	}
 	data := make(map[string]string)
-	err2 := yaml.Unmarshal(yfile, &data)
-	if err2 != nil {
-		return
+	if err := yaml.Unmarshal(yfile, &data); err != nil {
+		log.Fatal("Could not read server.yaml: ", err)
 	}
 
 	var config *tls.Config
@@ -93,8 +86,7 @@ func run() {
 		log.Println("Using TLS")
 		cer, err := tls.LoadX509KeyPair(data["certFile"], data["keyFile"])
 		if err != nil {
-			log.Println(err)
-			return
+			log.Fatal("Could not load TLS certificate: ", err)
 		}
 		config = &tls.Config{Certificates: []tls.Certificate{cer}}
 		log.Println("Created TLS config")
@@ -108,6 +100,7 @@ func run() {
 		ServerHttpServerPort:    2020,
 		ServerAdminServerPort:   9090,
 		ServerTlsConfig:         config,
+		HeartbeatUrl:            data["heartbeatUrl"],
 	}
 	start(tunnelServerConfig)
 }

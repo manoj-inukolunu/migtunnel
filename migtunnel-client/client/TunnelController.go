@@ -2,188 +2,144 @@ package client
 
 import (
 	"crypto/tls"
+	"errors"
 	log "github.com/sirupsen/logrus"
 	"golang/common"
 	"golang/migtunnel-client/db"
 	"golang/migtunnel-client/tunnels"
 	"golang/migtunnel-client/util"
 	"golang/proto"
-	"io"
 	"net"
 	"strconv"
-	"strings"
-	"sync"
-	"time"
 )
-
-var controlConnections map[string]net.Conn
-var tunnelsMap map[string]net.Conn
 
 const (
 	TunnelPort  = 2121
 	ControlPort = 9999
 )
 
-func init() {
-	controlConnections = make(map[string]net.Conn)
-	tunnelsMap = make(map[string]net.Conn)
-}
+// InsecureSkipVerify turns off certificate checks on the connections to the
+// migtunnel server. Leave it false: the server presents a certificate for
+// migtunnel.net and verifying it is what stops anyone else from reading or
+// changing tunnelled traffic in transit.
+var InsecureSkipVerify = false
 
-func (client *Client) StartControlConnection(localDb db.LocalDb, isLocal bool) {
+// StartControlConnection connects to the server and serves tunnel requests
+// until the connection is lost. It returns an error instead of panicking so
+// the supervisor can restart it with backoff, which reconnects the client.
+func (client *Client) StartControlConnection(localDb db.LocalDb, isLocal bool) error {
 	log.Infoln("Starting Control connection")
 	conn, err := getControlConnection(isLocal)
 	if err != nil {
-		log.Errorln("Failed to establish control connection ", "Error", err.Error())
-		panic(err)
+		return errors.New("could not establish control connection: " + err.Error())
 	}
-	mutex := sync.Mutex{}
-	mutex.Lock()
-	controlConnections["data"] = conn
-	tunnels.SaveControlConnection(conn)
-	mutex.Unlock()
+	stream := proto.NewMessageStream(conn)
+	tunnels.SaveControlConnection(stream)
+	tunnels.ReRegisterTunnels()
 
 	for {
-
-		message, err := proto.ReceiveMessage(conn)
-		log.Debugf("Received Message = %s", message)
+		message, err := stream.ReceiveMessage()
 		if err != nil {
-			if err.Error() == "EOF" {
-				panic("Server closed control connection stopping client now")
+			if proto.IsClosed(err) {
+				return errors.New("server closed control connection")
 			}
-			log.Errorln("Error on control connection ", "Error", err.Error())
+			return errors.New("error on control connection: " + err.Error())
 		}
+		log.Debugf("Received Message = %s", message)
 		if message.MessageType == "init-request" {
 			go HandleIncomingRequest(message, isLocal)
-		}
-		if message.MessageType == "ack-tunnel-create" {
-			log.Infoln("Received Ack for creating tunnel from the upstream server")
-			port, _ := strconv.Atoi(string(message.Data))
-			tunnels.UpdateHostNameToPortMap(message.HostName, port)
 		}
 	}
 }
 
+// HandleIncomingRequest opens a tunnel connection for a request from the
+// server and copies data between it and the local server.
 func HandleIncomingRequest(message *proto.Message, isLocal bool) {
-	tunnel := createNewTunnel(message, isLocal)
-	log.Println("Created a new TunnelPort")
-	localConn, localConnErr := createLocalConnection(tunnels.GetLocalServer(message.HostName))
-	if localConnErr != nil {
+	tunnelConn, err := createNewTunnel(message, isLocal)
+	if err != nil {
+		log.Errorf("Could not open tunnel connection for request %s: %s\n", message.TunnelId, err.Error())
+		return
+	}
+
+	localServer, ok := tunnels.GetLocalServer(message.HostName)
+	if !ok {
+		log.Errorf("No tunnel is registered for host %s\n", message.HostName)
+		tunnelConn.Close()
+		return
+	}
+
+	localConn, err := createLocalConnection(localServer)
+	if err != nil {
 		log.Errorf("Could not connect to local server on port %d "+
-			"Please check if server is running.\n", tunnels.GetLocalServer(message.HostName).Port)
+			"Please check if server is running. Error: %s\n", localServer.Port, err.Error())
+		tunnelConn.Close()
 		return
 	}
 	log.Infoln("Created Local Connection ", localConn.RemoteAddr())
-	/*tunnelProcessor := util.NewTeeReader(message.TunnelId, tunnel, localConn, localDb, false,
-	tunnels.GetLocalServer(message.HostName))*/
-	sig := make(chan bool)
-	tunnelToLocal := common.TeeTunnel{
-		Src: tunnel,
-		Dst: localConn,
-	}
-	localToTunnel := common.TeeTunnel{
-		Src: localConn,
-		Dst: tunnel,
-	}
+	pipe(tunnelConn, localConn)
+}
+
+// pipe copies data in both directions until the local server closes its side,
+// then closes both connections.
+func pipe(tunnelConn net.Conn, localConn net.Conn) {
+	tunnelToLocal := common.TeeTunnel{Src: tunnelConn, Dst: localConn}
+	localToTunnel := common.TeeTunnel{Src: localConn, Dst: tunnelConn}
+
 	go func() {
-		log.Infoln("Reading data form tunnel")
-		//err := tunnelProcessor.TunnelToLocal()
-		/*_, err := io.Copy(localConn, tunnel)*/
-		err := tunnelToLocal.CopySrcToDest()
-		if err != nil && !strings.Contains(err.Error(), "use of closed") {
-			log.Errorln("Error reading from tunnel ", err.Error())
+		log.Infoln("Copying data from tunnel to local server")
+		if err := tunnelToLocal.CopySrcToDest(); err != nil && !proto.IsClosed(err) {
+			log.Errorln("Error copying from tunnel to local ", err.Error())
 		}
-		log.Infoln("Finished writing data from tunnel to local")
-		//sig <- true
 	}()
-	//err := tunnelProcessor.LocalToTunnel()
-	log.Infoln("Copying from Local to Tunnel")
-	//_, err := io.Copy(tunnel, localConn)
-	err := localToTunnel.CopySrcToDest()
-	err = localConn.Close()
-	tunnel.Close()
-	if err != nil && !strings.Contains(err.Error(), "use of closed") {
-		log.Errorln("Error writing to tunnel ", err.Error())
+
+	log.Infoln("Copying data from local server to tunnel")
+	if err := localToTunnel.CopySrcToDest(); err != nil && !proto.IsClosed(err) {
+		log.Errorln("Error copying from local to tunnel ", err.Error())
 	}
-	log.Infoln("Finished Writing data to tunnel")
-	//<-sig
-	close(sig)
-	log.Debugln("All Done")
-	closeConnections(localConn, tunnel)
+
+	// Closing both ends unblocks the tunnel-to-local copy if it is still running.
+	localConn.Close()
+	tunnelConn.Close()
+	log.Infoln("Finished handling request")
 }
 
 func getControlConnection(isLocal bool) (net.Conn, error) {
 	if isLocal {
-		conn, err := net.Dial("tcp", util.GetRemoteUrl(isLocal, ControlPort))
-		return conn, err
-	} else {
-		conf := &tls.Config{
-			InsecureSkipVerify: true,
-		}
-		conn, err := tls.Dial("tcp", util.GetRemoteUrl(isLocal, ControlPort), conf)
-		return conn, err
+		return net.Dial("tcp", util.GetRemoteUrl(isLocal, ControlPort))
 	}
+	return tls.Dial("tcp", util.GetRemoteUrl(isLocal, ControlPort), serverTlsConfig())
 }
 
-func closeConnections(localConn net.Conn, tunnel net.Conn) {
-	if !checkClosed(localConn) {
-		err := localConn.Close()
-		if err != nil && !strings.Contains(err.Error(), "use of closed") {
-			log.Errorln("Error while closing local connection ", err.Error())
-			return
-		}
+func createNewTunnel(message *proto.Message, isLocal bool) (net.Conn, error) {
+	conn, err := createTunnelConnection(isLocal)
+	if err != nil {
+		return nil, errors.New("could not connect to the tunnel server: " + err.Error())
 	}
-	if !checkClosed(tunnel) {
-		err := tunnel.Close()
-		if err != nil && !strings.Contains(err.Error(), "use of closed") {
-			log.Errorln("Error while closing tunnel connection ", err.Error())
-			return
-		}
-	}
-}
-
-func checkClosed(conn net.Conn) bool {
-	one := make([]byte, 1)
-	conn.SetReadDeadline(time.Now())
-	if _, err := conn.Read(one); err == io.EOF {
-		log.Errorln("Detected closed Local connection")
+	if err := proto.NewMessageStream(conn).SendMessage(message); err != nil {
 		conn.Close()
-		return true
+		return nil, errors.New("could not send init-request on the tunnel connection: " + err.Error())
 	}
-	return false
+	return conn, nil
 }
 
-func createNewTunnel(message *proto.Message, isLocal bool) net.Conn {
-	conn := createTunnelConnection(isLocal)
-	mutex := sync.Mutex{}
-	mutex.Lock()
-	tunnelsMap[message.TunnelId] = conn
-	mutex.Unlock()
-	proto.SendMessage(message, conn)
-	return conn
-}
-
-func createTunnelConnection(isLocal bool) net.Conn {
+func createTunnelConnection(isLocal bool) (net.Conn, error) {
 	if isLocal {
-		conn, _ := net.Dial("tcp", util.GetRemoteUrl(isLocal, TunnelPort))
-		return conn
+		return net.Dial("tcp", util.GetRemoteUrl(isLocal, TunnelPort))
 	}
-	conf := &tls.Config{
-		InsecureSkipVerify: true,
-	}
-	conn, _ := tls.Dial("tcp", util.GetRemoteUrl(isLocal, TunnelPort), conf)
-	return conn
+	return tls.Dial("tcp", util.GetRemoteUrl(isLocal, TunnelPort), serverTlsConfig())
+}
+
+// serverTlsConfig is the TLS configuration for connections to the server.
+func serverTlsConfig() *tls.Config {
+	return &tls.Config{InsecureSkipVerify: InsecureSkipVerify} //nolint:gosec // opt-in via --insecure
 }
 
 func createLocalConnection(server tunnels.LocalServer) (net.Conn, error) {
 	if server.Tls {
-		conf := &tls.Config{
-			InsecureSkipVerify: true,
-		}
-		conn, err := tls.Dial("tcp", server.ServerFqdn+":"+strconv.Itoa(int(server.Port)), conf)
-		return conn, err
-	} else {
-		conn, err := net.Dial("tcp", "localhost:"+strconv.Itoa(int(server.Port)))
-		return conn, err
+		// Local TLS servers normally use a self-signed certificate, so the
+		// certificate is not verified for them.
+		conf := &tls.Config{InsecureSkipVerify: true} //nolint:gosec
+		return tls.Dial("tcp", server.ServerFqdn+":"+strconv.Itoa(int(server.Port)), conf)
 	}
-
+	return net.Dial("tcp", "localhost:"+strconv.Itoa(int(server.Port)))
 }

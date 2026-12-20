@@ -3,8 +3,10 @@ package util
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"github.com/google/uuid"
 	"golang/migtunnel-client/data"
+	"io"
 	"net/http"
 	"strconv"
 )
@@ -23,10 +25,18 @@ func GetTunnels(adminUrl string) ([]data.TunnelCreateRequest, error) {
 }
 
 func RegisterTunnel(adminUrl string, tunnelRegisterRequest data.TunnelCreateRequest) error {
-	jsonData, _ := json.Marshal(tunnelRegisterRequest)
-	_, err := http.Post(adminUrl, "application/json", bytes.NewBuffer(jsonData))
+	jsonData, err := json.Marshal(tunnelRegisterRequest)
 	if err != nil {
 		return err
+	}
+	response, err := http.Post(adminUrl, "application/json", bytes.NewBuffer(jsonData))
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(response.Body)
+		return errors.New(string(body))
 	}
 	return nil
 }

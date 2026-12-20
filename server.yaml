@@ -1,3 +1,6 @@
 certFile: ""
 keyFile: ""
 useTLS: false
+# Optional. Pinged once a minute so an external monitor can tell the server is up.
+# Leave empty to disable.
+heartbeatUrl: ""

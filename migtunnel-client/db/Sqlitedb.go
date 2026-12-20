@@ -21,20 +21,21 @@ type LocalDb struct {
 
 func NewLocalDb(file string) LocalDb {
 	var d *sql.DB
+	var err error
 	if file == "" {
-		d, _ = sql.Open("sqlite", ":memory:")
+		d, err = sql.Open("sqlite", ":memory:")
 	} else {
 		log.Println("Saving all requests to file ", file)
-		d, _ = sql.Open("sqlite", file)
+		d, err = sql.Open("sqlite", file)
+	}
+	if err != nil {
+		log.Fatal("Could not open database ", err)
 	}
 
-	d.Exec("BEGIN TRANSACTION")
 	_, sqlExecErr := d.Exec(string(sqlFile))
 	if sqlExecErr != nil {
-		d.Exec("ROLLBACK")
 		log.Fatal("Could not create tables", sqlExecErr.Error())
 	}
-	d.Exec("COMMIT")
 	return LocalDb{
 		FilePath: file,
 		db:       d,
@@ -44,16 +45,25 @@ func NewLocalDb(file string) LocalDb {
 func (d *LocalDb) Get(id int64) (data.TunnelData, error) {
 	row := d.db.QueryRow("select ID,TUNNEL_ID,REQUEST_DATA,RESPONSE_DATA,LOCAL_PORT from ALL_REQUESTS where id=?", id)
 	var tunnelData data.TunnelData
+	var requestData []byte
+	var responseData []byte
 	err := row.Scan(
 		&tunnelData.Id,
 		&tunnelData.TunnelId,
-		&tunnelData.RequestData,
-		&tunnelData.ResponseData,
+		&requestData,
+		&responseData,
 		&tunnelData.LocalPort,
 	)
-	tunnelData.RequestData = uncompress(tunnelData.RequestData)
-	tunnelData.ResponseData = uncompress(tunnelData.ResponseData)
-	return tunnelData, err
+	if err != nil {
+		return data.TunnelData{}, err
+	}
+	if tunnelData.RequestData, err = uncompress(requestData); err != nil {
+		return data.TunnelData{}, err
+	}
+	if tunnelData.ResponseData, err = uncompress(responseData); err != nil {
+		return data.TunnelData{}, err
+	}
+	return tunnelData, nil
 }
 
 func (d *LocalDb) ListWithoutData(start int64, limit int) ([]data.TunnelData, error) {
@@ -61,27 +71,26 @@ func (d *LocalDb) ListWithoutData(start int64, limit int) ([]data.TunnelData, er
 	if err != nil {
 		return nil, err
 	}
+	defer results.Close()
 	var rows []data.TunnelData
-	var temp data.TunnelData
-	var tunnelId string
 	for results.Next() {
-		err := results.Scan(&temp.Id, &tunnelId)
-		temp.TunnelId = tunnelId
-		if err != nil {
+		var temp data.TunnelData
+		if err := results.Scan(&temp.Id, &temp.TunnelId); err != nil {
 			return nil, err
 		}
 		rows = append(rows, temp)
 	}
-
-	return rows, nil
+	return rows, results.Err()
 
 }
 
-func uncompress(in []byte) []byte {
+func uncompress(in []byte) ([]byte, error) {
 	buf := bytes.NewBuffer(in)
-	reader, _ := gzip.NewReader(buf)
-	bytes, _ := io.ReadAll(reader)
-	return bytes
+	reader, err := gzip.NewReader(buf)
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(reader)
 }
 
 func compress(in []byte) ([]byte, error) {
@@ -100,10 +109,12 @@ func (d *LocalDb) Save(t data.TunnelData) error {
 	reqData, err := compress(t.RequestData)
 	if err != nil {
 		log.Println("Could not compress request Data", err.Error())
+		return err
 	}
 	respData, err := compress(t.ResponseData)
 	if err != nil {
 		log.Println("Could not compress response Data", err.Error())
+		return err
 	}
 	_, err = d.db.Exec("INSERT INTO ALL_REQUESTS VALUES (?,?,?,?,?,?,?) ",
 		t.Id, t.TunnelId, t.IsReplay, reqData, respData, t.LocalPort, "")

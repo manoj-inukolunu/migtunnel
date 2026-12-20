@@ -4,36 +4,30 @@ import (
 	"golang/migtunnel-client/tunnels"
 	"log"
 	"net"
+	"strconv"
 	"time"
 )
 
+// CheckLocalServerPorts reports whether each registered tunnel's local server
+// is accepting connections.
 func CheckLocalServerPorts() {
-	registeredTunnels := tunnels.GetRegisteredTunnels()
-
-	log.Println("Admin Server running on %s ")
-
-	registeredTunnels.Range(func(key, value any) bool {
-		if rawConnect("localhost", value.(string)) {
-			log.Println("SUCCESS Connection to server on port %s successful", value)
+	for _, tunnel := range tunnels.ListRegisteredTunnels() {
+		port := strconv.Itoa(int(tunnel.Server.Port))
+		if rawConnect("localhost", port) {
+			log.Println("SUCCESS Connection to server on port", port, "successful")
 		} else {
-			log.Println("FAIL could not connect to server on port %s", value)
+			log.Println("FAIL could not connect to server on port", port)
 		}
-
-		return true
-	})
-
+	}
 }
 
 func rawConnect(host string, port string) bool {
 	timeout := time.Second
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), timeout)
 	if err != nil {
-		log.Println("Could not connect to port %s %s", port, err.Error())
+		log.Println("Could not connect to port", port, err.Error())
 		return false
 	}
-	if conn != nil {
-		defer conn.Close()
-		return true
-	}
+	conn.Close()
 	return true
 }
